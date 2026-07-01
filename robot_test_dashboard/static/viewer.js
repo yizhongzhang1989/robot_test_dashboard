@@ -135,6 +135,7 @@ function setSelected(link, notify) {
   // waiting for the next poll cycle
   const _tf = window.__lastLinkTf;
   if (_tf) { placeCurrent(_tf); placeSelFrame(_tf); }
+  invalidate();
   if (notify && typeof window.__onPickLink === "function") {
     window.__onPickLink(selectedLink, !!editDefs[selectedLink],
                         editDefs[selectedLink] || null);
@@ -181,6 +182,110 @@ function rosMat(a) {
     a[0][0], a[0][1], a[0][2], a[0][3], a[1][0], a[1][1], a[1][2], a[1][3],
     a[2][0], a[2][1], a[2][2], a[2][3], a[3][0], a[3][1], a[3][2], a[3][3]);
 }
+
+// ---- pose smoothing -----------------------------------------------------
+// The robot pose (link_tf) arrives from the server at a modest poll rate;
+// applying it directly makes motion look stepped. Instead each poll sets a
+// TARGET pose and the render loop eases the DISPLAYED pose toward it every
+// frame (position lerp + quaternion slerp), so motion is smooth at the full
+// frame rate no matter how often we poll. Each link's world transform is eased
+// independently -- visually seamless for the small deltas between polls, and it
+// needs no client-side FK (the server already did the FK via TF).
+const SMOOTH_TAU = 0.06;               // easing time constant (s); smaller = snappier
+const _ONE = new THREE.Vector3(1, 1, 1);
+const _dm = new THREE.Matrix4();
+const _cm = new THREE.Matrix4();
+const _dp = new THREE.Vector3(), _dq = new THREE.Quaternion(), _dsc = new THREE.Vector3();
+let targetPose = {};                   // link -> {pos:Vector3, quat:Quaternion}
+const dispPose = {};                   // link -> {pos:Vector3, quat:Quaternion} (eased)
+const dispTf = {};                     // link -> row-major 4x4 array (fed to the place* fns)
+window.__lastLinkTf = dispTf;          // everything reads the live, smoothed pose
+
+// On-demand rendering: the loop only does real work (place geometry + draw)
+// when something changed -- a link is still easing, the camera is moving, or
+// invalidate() was called (selection, toggle, resize, a mesh/texture finished
+// loading). When the robot is still and nobody interacts, an idle canvas costs
+// almost nothing, so many dashboards can share a screen.
+let needsRender = true;
+function invalidate() { needsRender = true; }
+// a late-arriving mesh texture (e.g. the UR's diffuse map) must trigger a redraw
+THREE.DefaultLoadingManager.onLoad = invalidate;
+
+const POS_EPS = 1e-4;                  // ~0.1 mm: a link nearer than this is "settled"
+const ANG_EPS = 5e-4;                  // ~0.03 deg
+const _hm = new THREE.Matrix4();       // scratch world matrix (avoids per-frame alloc)
+// Fill an existing Matrix4 from a row-major link_tf array (no allocation).
+function rosMatInto(m, a) {
+  return m.set(
+    a[0][0], a[0][1], a[0][2], a[0][3], a[1][0], a[1][1], a[1][2], a[1][3],
+    a[2][0], a[2][1], a[2][2], a[2][3], a[3][0], a[3][1], a[3][2], a[3][3]);
+}
+// Recompose an eased pose into a link's reusable row-major dispTf array.
+function writeDispArray(link, pos, quat) {
+  _cm.compose(pos, quat, _ONE);
+  const e = _cm.elements;              // column-major -> row-major array
+  let a = dispTf[link];
+  if (!a) a = dispTf[link] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]];
+  a[0][0] = e[0]; a[0][1] = e[4]; a[0][2] = e[8];  a[0][3] = e[12];
+  a[1][0] = e[1]; a[1][1] = e[5]; a[1][2] = e[9];  a[1][3] = e[13];
+  a[2][0] = e[2]; a[2][1] = e[6]; a[2][2] = e[10]; a[2][3] = e[14];
+}
+
+// Latest server pose becomes the interpolation target. A link seen for the
+// first time (or after a model change) SNAPS so it doesn't ease in from the
+// origin; links that vanished are dropped.
+function setTargetPose(linkTf) {
+  const next = {};
+  let changed = false;
+  for (const link in linkTf) {
+    rosMatInto(_dm, linkTf[link]);
+    _dm.decompose(_dp, _dq, _dsc);
+    next[link] = { pos: _dp.clone(), quat: _dq.clone() };
+    if (!dispPose[link]) {                       // new link: snap + draw it once
+      dispPose[link] = { pos: _dp.clone(), quat: _dq.clone() };
+      writeDispArray(link, _dp, _dq);
+      changed = true;
+    }
+  }
+  for (const link in dispPose) {
+    if (!next[link]) { delete dispPose[link]; delete dispTf[link]; changed = true; }
+  }
+  targetPose = next;
+  if (changed) invalidate();                     // links added/removed -> redraw once
+}
+
+// Ease the displayed pose toward the target and refresh the row-major arrays
+// the place* functions consume. Returns true while any link is actually moving;
+// a link within POS_EPS/ANG_EPS of its target is left untouched (no work, no
+// redraw) so a still robot is free. The deadband also means the redraw rate
+// scales with how fast the robot moves -- full frame rate in motion, zero at rest.
+function advanceInterp(dt) {
+  const alpha = 1 - Math.exp(-dt / SMOOTH_TAU);
+  let moving = false;
+  for (const link in targetPose) {
+    const t = targetPose[link];
+    let d = dispPose[link];
+    if (!d) { d = dispPose[link] = { pos: t.pos.clone(), quat: t.quat.clone() }; }
+    if (d.pos.distanceTo(t.pos) < POS_EPS && d.quat.angleTo(t.quat) < ANG_EPS) continue;
+    d.pos.lerp(t.pos, alpha);
+    d.quat.slerp(t.quat, alpha);
+    writeDispArray(link, d.pos, d.quat);
+    moving = true;
+  }
+  return moving;
+}
+
+// Place all pose-dependent geometry (meshes, frames, aux, skeleton, TCP triad)
+// at the smoothed pose. Called from the render loop only when the pose changed;
+// labels are placed separately (they also move when only the camera moves).
+function placeGeometry(tf) {
+  placeCurrent(tf); placeAux(tf); placeFrames(tf); placeSelFrame(tf);
+  updateSkeleton(tf, !opt.mesh || opt.auxOnly || !window.__hasMeshes);
+  const tip = window.__tipFrame;
+  if (tip && tf[tip]) { tcpAxes.visible = true; rosMatInto(tcpAxes.matrix, tf[tip]); }
+  else if (tcpAxes.visible) { tcpAxes.visible = false; }
+}
+
 function ensureMeshes(visuals) {
   visuals.forEach((v, i) => {
     const key = v.link + "#" + i;
@@ -218,6 +323,7 @@ function ensureMeshes(visuals) {
       obj.matrixAutoUpdate = false;
       obj.userData.link = v.link;          // for raycast → link lookup
       item.kind = entry.kind; item.solid = obj; item.meshes = meshes; scene.add(obj);
+      invalidate();                        // a mesh just loaded -> draw it
     });
   });
 }
@@ -226,14 +332,18 @@ function placeCurrent(linkTf) {
     const it = meshItems[key]; if (!it.solid) continue;
     const lm = linkTf[it.link];
     const hide = !lm || !opt.mesh || opt.auxOnly;   // aux-only hides robot meshes
-    if (hide) { it.solid.visible = false; continue; }
+    if (hide) { if (it.solid.visible) it.solid.visible = false; continue; }
     it.solid.visible = true;
     // Selected link -> orange highlight; otherwise each mesh keeps its BASE
     // material (native COLLADA colours for .dae, neutral grey for STL) so UR
-    // robots show their real colours while selection still highlights.
-    const sel = (it.link === selectedLink);
-    for (const m of it.meshes) m.material = sel ? highlightMat : m.userData.baseMat;
-    it.solid.matrix.copy(rosMat(lm).multiply(it.local));
+    // robots show their real colours while selection still highlights. Only
+    // reassign on change to avoid needless GPU state churn.
+    const hi = (it.link === selectedLink);
+    for (const m of it.meshes) {
+      const mat = hi ? highlightMat : m.userData.baseMat;
+      if (m.material !== mat) m.material = mat;
+    }
+    it.solid.matrix.multiplyMatrices(rosMatInto(_hm, lm), it.local);   // reuse scratch
   }
 }
 
@@ -321,8 +431,8 @@ function placeFrames(linkTf) {
   for (const link in frameAxes) {
     const ax = frameAxes[link]; const lm = linkTf[link];
     // the selected link gets the THICK highlight frame instead of the thin one
-    if (!lm || !opt.frames || link === selectedLink) { ax.visible = false; continue; }
-    ax.visible = true; ax.matrix.copy(rosMat(lm));
+    if (!lm || !opt.frames || link === selectedLink) { if (ax.visible) ax.visible = false; continue; }
+    ax.visible = true; rosMatInto(ax.matrix, lm);
   }
 }
 
@@ -472,6 +582,7 @@ function resetView(linkTf) {
   const sz = box.getSize(new THREE.Vector3()).length() || 1.0;
   controls.target.copy(c);
   camera.position.set(c.x + sz, c.y - sz, c.z + sz * 0.7); controls.update();
+  invalidate();
 }
 function fitView(linkTf) {
   if (didFit) return;
@@ -513,12 +624,7 @@ window.addEventListener("keydown", (e) => {
 });
 
 // Re-apply visibility/highlight to the static scene after a toggle change.
-function refreshStatic() {
-  const tf = window.__lastLinkTf;
-  if (!tf) return;
-  placeCurrent(tf); placeAux(tf); placeFrames(tf); placeSelFrame(tf); placeLabels(tf);
-  updateSkeleton(tf, !opt.mesh || opt.auxOnly || !window.__hasMeshes);
-}
+function refreshStatic() { invalidate(); }   // the render loop re-places everything
 
 // ---- live joint-angle panel (read-only, in the 3D overlay) --------------
 // Mirrors the robot_web_viewer joint bars: one coloured bar per movable joint,
@@ -635,13 +741,9 @@ async function poll() {
     jointTree = s.joint_tree || [];
     if (s.has_meshes) ensureMeshes(s.visuals || []);
     ensureFrames(tf);
-    placeCurrent(tf); placeAux(tf); placeFrames(tf); placeSelFrame(tf); placeLabels(tf);
-    updateSkeleton(tf, !opt.mesh || opt.auxOnly || !s.has_meshes);
+    window.__tipFrame = s.tip_frame || "";
+    setTargetPose(tf);      // feed the smoother; the render loop eases + places the pose
     fitView(tf);
-    window.__lastLinkTf = tf;
-    const tip = s.tip_frame;
-    if (tip && tf[tip]) { tcpAxes.visible = true; tcpAxes.matrix.copy(rosMat(tf[tip])); }
-    else { tcpAxes.visible = false; }
     if ($("n-links")) $("n-links").textContent = (s.links || []).length || "—";
     if ($("n-aux")) $("n-aux").textContent = (s.aux_links || []).length || 0;
     if ($("model-pill")) {
@@ -674,10 +776,14 @@ if ($("vf-collapse")) $("vf-collapse").onclick = () => {
   b.textContent = collapsed ? "+" : "−";
   b.setAttribute("aria-expanded", String(!collapsed));
 };
-poll(); setInterval(poll, 200);
+poll(); setInterval(poll, 100);
 
-// ---- render loop --------------------------------------------------------
-function resizeToDisplay() {
+// ---- render loop (on-demand) --------------------------------------------
+// Resize is handled by a ResizeObserver instead of reading canvas.clientWidth
+// every frame (which forces a synchronous layout reflow each frame).
+let _pendingResize = true;
+function applyResize() {
+  _pendingResize = false;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w || !h) return;
   const pr = renderer.getPixelRatio();
@@ -686,8 +792,21 @@ function resizeToDisplay() {
     camera.aspect = w / h; camera.updateProjectionMatrix();
   }
 }
-(function animate() {
+new ResizeObserver(() => { _pendingResize = true; invalidate(); }).observe(canvas);
+
+let _prevT = performance.now();
+(function animate(now) {
   requestAnimationFrame(animate);
-  resizeToDisplay(); controls.update(); renderer.render(scene, camera);
-  if (window.__lastLinkTf) placeLabels(window.__lastLinkTf);
+  const t = now || performance.now();
+  const dt = Math.min(0.1, Math.max(0, (t - _prevT) * 0.001)); _prevT = t;
+  if (_pendingResize) applyResize();
+  const moving = advanceInterp(dt);        // ease poses; true while any link moves
+  const camMoved = controls.update();      // true while the camera moves (drag / damping)
+  const geomDirty = moving || needsRender;
+  if (geomDirty || camMoved) {
+    if (geomDirty) placeGeometry(dispTf);   // re-place the robot only when it moved
+    placeLabels(dispTf);                    // labels reproject on robot OR camera move
+    renderer.render(scene, camera);
+    needsRender = false;
+  }
 })();
